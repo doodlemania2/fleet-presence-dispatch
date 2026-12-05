@@ -1,7 +1,6 @@
 # Shared workflow for the fleet presence standard (requirement 7). An app repo calls it on every push to its trunk.
 # It lives in this PUBLIC repo so public app repos (claviger, TDPdf, documenso) can call it; private ones use it too.
 #
-#
 #   on: { push: { branches: [main] } }
 #   jobs:
 #     presence:
@@ -12,16 +11,32 @@
 #         targets: '["doodlemania2/claviger-site"]'
 #         runner: tdp-k3s-claviger
 #       secrets:
-#         dispatch_token: ${{ secrets.FLEET_DISPATCH_TOKEN }}
+#         dispatch_token: ${{ secrets.FLEET_DISPATCH_TOKEN }}       # GitHub site repos (GitHub callers)
+#         site_dispatch_token: ${{ secrets.SOCIALS_TOKEN }}         # Forgejo site repos (Forgejo callers only)
 #
-# It works out which features the push touched (presence/features.json `sources`), then sends `app-changed` to every
-# target AT THE SAME TIME (a matrix, max-parallel unlimited). If a feature became `ready`, it also sends
-# `feature-shipped` to TDPPublic for the social campaign. Without the token it warns and exits 0, so it never turns a
-# push red; each receiver's nightly run is the fallback.
+# It works out which features the push touched (presence/features.json `sources`), then tells every target to rebuild,
+# AT THE SAME TIME (a matrix, max-parallel unlimited). Without a token it warns and exits 0, so it never turns a push
+# red; each receiver's nightly run is the fallback.
 #
-# FLEET_DISPATCH_TOKEN: a fine-grained token with Contents write on the target site repos and TDPPublic (the dispatches
-# API needs write). Reading the caller repo uses the job's own github.token. In a public repo, call this only on push,
-# never on pull_request, so fork PRs never see the secret.
+# How a target is told depends on where the CALLER runs and where the TARGET lives:
+#   - Caller on Forgejo, target a Forgejo repo: Forgejo has no repository_dispatch. The job finds every workflow in the
+#     target that lists `app-changed` and has a `workflow_dispatch` trigger, and starts each one through the Forgejo
+#     API (POST /api/v1/repos/{owner}/{repo}/actions/workflows/{file}/dispatches, ref = the target's default branch,
+#     no inputs). Token: site_dispatch_token, a Forgejo token with write on the site repos (the fleet passes
+#     SOCIALS_TOKEN, held by the tdp-signals bot). A target with no such workflow gets a warning naming it.
+#   - Target on GitHub (from either side): repository_dispatch `app-changed` with client_payload, as before.
+#     Token: dispatch_token, a fine-grained GitHub token with Contents write on the target site repos.
+#   - Caller on GitHub, target on Forgejo: not possible from here. Forgejo is not reachable from GitHub-hosted runners,
+#     and no Forgejo token is kept in a GitHub repo. GitHub answers 404 for the moved repo and the job prints a
+#     ::notice saying so. The fix is to call this workflow from the app repo's Forgejo pull mirror
+#     (.forgejo/workflows/, with site_dispatch_token), or to start the site's deploy by hand.
+#
+# Socials: the `feature-shipped` send to TDPPublic is gone (TDPPublic moved to Forgejo and the GitHub copy is deleted).
+# Each app repo sends it with tdp-agent-skills templates/release-signals. send_socials and socials_repo are still
+# declared so existing callers keep working, and do nothing.
+#
+# Reading the caller repo uses the job's own github.token. In a public repo, call this only on push, never on
+# pull_request, so fork PRs never see the secrets.
 name: presence-dispatch
 
 on:
@@ -39,8 +54,9 @@ on:
         type: string
         required: true
       socials_repo:
+        description: Deprecated, does nothing. Socials go through tdp-agent-skills templates/release-signals.
         type: string
-        default: doodlemania2/TDPPublic
+        default: ''
       kit_ref:
         description: >-
           fleet-presence-dispatch ref to load presence-diff.mjs from. Leave empty: it then uses the commit THIS workflow
@@ -48,13 +64,15 @@ on:
         type: string
         default: ''
       send_socials:
-        description: >-
-          Send feature-shipped to the socials repo. A repo that calls this on two branches (STFoA-Church: staging and
-          main) passes `github.ref_name == 'main'` so a feature is announced once, when it is released.
+        description: Deprecated, does nothing. Socials go through tdp-agent-skills templates/release-signals.
         type: boolean
-        default: true
+        default: false
     secrets:
       dispatch_token:
+        description: GitHub token, Contents write on the GitHub site repos. Used for GitHub targets.
+        required: false
+      site_dispatch_token:
+        description: Forgejo token with write on the Forgejo site repos (SOCIALS_TOKEN). Used only when run on Forgejo.
         required: false
 
 permissions:
@@ -66,12 +84,12 @@ jobs:
     timeout-minutes: 5
     outputs:
       payload: ${{ steps.diff.outputs.payload }}
-      shipped: ${{ steps.diff.outputs.shipped }}
       has_token: ${{ steps.diff.outputs.has_token }}
     steps:
       - id: diff
         env:
           DISPATCH_TOKEN: ${{ secrets.dispatch_token }}
+          SITE_DISPATCH_TOKEN: ${{ secrets.site_dispatch_token }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           BEFORE: ${{ github.event.before }}
@@ -81,33 +99,30 @@ jobs:
           KIT_REF: ${{ inputs.kit_ref || job.workflow_sha }}
         run: |
           set -eu
-          if [ -z "${DISPATCH_TOKEN}" ]; then
-            echo "::warning::FLEET_DISPATCH_TOKEN is not set; the sites were not told. Their nightly run picks this up."
+          if [ -z "${DISPATCH_TOKEN}" ] && [ -z "${SITE_DISPATCH_TOKEN}" ]; then
+            echo "::warning::No dispatch token (dispatch_token or site_dispatch_token) was passed; the sites were not told. Their nightly run picks this up."
             echo "has_token=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "has_token=true" >> "$GITHUB_OUTPUT"
           # Never run presence-diff.mjs from a branch: only a 40-hex commit (job.workflow_sha, or a caller's pinned
           # kit_ref). Otherwise warn and send an empty feature list, so a push never turns red.
-          empty='{"has_features_file":false,"features_touched":[],"features_shipped":[],"shipped_details":[]}'
+          empty='{"has_features_file":false,"features_touched":[],"features_shipped":[]}'
           if ! [[ "${KIT_REF}" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::warning::kit_ref '${KIT_REF}' is not a commit SHA; not running presence-diff.mjs. Pin uses: to a SHA and drop kit_ref."
+            echo "::warning::kit_ref '${KIT_REF}' is not a commit SHA; not running presence-diff.mjs. Pin uses: to a SHA and drop kit_ref (on Forgejo, pass kit_ref: the same SHA)."
             diff="${empty}"
           else
             curl -fsS "https://raw.githubusercontent.com/doodlemania2/fleet-presence-dispatch/${KIT_REF}/scripts/presence-diff.mjs" \
               -o "${RUNNER_TEMP}/presence-diff.mjs"
-            diff=$(node "${RUNNER_TEMP}/presence-diff.mjs") || { echo "::warning::presence-diff failed; sending an empty feature list"; diff='{"has_features_file":false,"features_touched":[],"features_shipped":[],"shipped_details":[]}'; }
+            diff=$(node "${RUNNER_TEMP}/presence-diff.mjs") || { echo "::warning::presence-diff failed; sending an empty feature list"; diff="${empty}"; }
           fi
           echo "presence-diff: ${diff}"
           payload=$(DIFF="${diff}" node -e '
             const d = JSON.parse(process.env.DIFF);
             const e = process.env;
             process.stdout.write(JSON.stringify({ property: e.PROPERTY, repo: e.REPO, ref: e.REF_NAME, sha: e.SHA,
-              before: e.BEFORE, features_touched: d.features_touched, features_shipped: d.features_shipped,
-              shipped_details: d.shipped_details || [] }));')
+              before: e.BEFORE, features_touched: d.features_touched || [], features_shipped: d.features_shipped || [] }));')
           echo "payload=${payload}" >> "$GITHUB_OUTPUT"
-          shipped=$(DIFF="${diff}" node -e 'process.stdout.write(String(JSON.parse(process.env.DIFF).features_shipped.length))')
-          echo "shipped=${shipped}" >> "$GITHUB_OUTPUT"
 
   sites:
     needs: plan
@@ -121,37 +136,71 @@ jobs:
     steps:
       - name: Send app-changed
         env:
-          TOKEN: ${{ secrets.dispatch_token }}
+          GH_DISPATCH_TOKEN: ${{ secrets.dispatch_token }}
+          FJ_TOKEN: ${{ secrets.site_dispatch_token }}
+          SERVER_URL: ${{ github.server_url }}
           TARGET: ${{ matrix.target }}
           PAYLOAD: ${{ needs.plan.outputs.payload }}
         run: |
-          body=$(printf '{"event_type":"app-changed","client_payload":%s}' "${PAYLOAD}")
-          status=$(curl -sS -o /tmp/dispatch.out -w '%{http_code}' --max-time 30 -X POST \
-            -H "Authorization: Bearer ${TOKEN}" -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${TARGET}/dispatches" -d "${body}") || status=000
-          if [ "${status}" != "204" ]; then
-            echo "::warning::${TARGET} answered ${status}; its nightly run picks this change up."
-            cat /tmp/dispatch.out || true
+          set -u
+          out="${RUNNER_TEMP:-/tmp}/dispatch.out"
+          jsget() { node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{try{const v=JSON.parse(s);const r=new Function("v","return "+process.argv[1])(v);process.stdout.write(Array.isArray(r)?r.join("\n"):String(r??""))}catch(e){}})' "$1"; }
+
+          # 1. Running on Forgejo (server_url is not github.com): a Forgejo target is started through workflow_dispatch.
+          if [ "${SERVER_URL%/}" != "https://github.com" ]; then
+            api="${SERVER_URL%/}/api/v1"
+            if [ -z "${FJ_TOKEN}" ]; then
+              echo "::warning::site_dispatch_token is not set; ${TARGET} is not told if it lives on this Forgejo. Its nightly run picks this up."
+            else
+              auth="Authorization: token ${FJ_TOKEN}"
+              code=$(curl -sS -o "${out}" -w '%{http_code}' --max-time 30 -H "${auth}" "${api}/repos/${TARGET}") || code=000
+              if [ "${code}" = "200" ] && [ "$(jsget 'v.mirror' < "${out}")" != "true" ]; then
+                branch=$(jsget 'v.default_branch' < "${out}")
+                # Forgejo runs .forgejo/workflows when it exists, otherwise .github/workflows.
+                dir=.forgejo/workflows
+                code=$(curl -sS -o "${out}" -w '%{http_code}' --max-time 30 -H "${auth}" "${api}/repos/${TARGET}/contents/${dir}?ref=${branch}") || code=000
+                if [ "${code}" != "200" ]; then
+                  dir=.github/workflows
+                  code=$(curl -sS -o "${out}" -w '%{http_code}' --max-time 30 -H "${auth}" "${api}/repos/${TARGET}/contents/${dir}?ref=${branch}") || code=000
+                fi
+                started=0
+                for wf in $( [ "${code}" = "200" ] && jsget 'v.filter(f=>f.type==="file"&&/\.ya?ml$/.test(f.name)).map(f=>f.name)' < "${out}" ); do
+                  curl -fsS --max-time 30 -H "${auth}" "${api}/repos/${TARGET}/raw/${dir}/${wf}?ref=${branch}" -o "${out}.wf" || continue
+                  if ! grep -q 'app-changed' "${out}.wf" || ! grep -Eq '^[[:space:]]*workflow_dispatch:' "${out}.wf"; then
+                    continue
+                  fi
+                  body=$(printf '{"ref":"%s"}' "${branch}")
+                  status=$(curl -sS -o "${out}" -w '%{http_code}' --max-time 30 -X POST -H "${auth}" \
+                    -H "Content-Type: application/json" "${api}/repos/${TARGET}/actions/workflows/${wf}/dispatches" -d "${body}") || status=000
+                  case "${status}" in
+                    2*) echo "${TARGET} ${wf} started (workflow_dispatch on ${branch})."; started=$((started + 1)) ;;
+                    *) echo "::warning::${TARGET} ${wf} answered ${status} to workflow_dispatch; its nightly run picks this change up."; cat "${out}" || true ;;
+                  esac
+                done
+                if [ "${started}" = "0" ]; then
+                  echo "::warning::${TARGET} is on Forgejo but no workflow in ${dir} lists app-changed with a workflow_dispatch trigger (or none started). Its property agent must add one; its nightly run is the fallback."
+                fi
+                exit 0
+              fi
+              # Not a Forgejo repo of its own (absent, or a pull mirror of GitHub): fall through to GitHub.
+            fi
+          fi
+
+          # 2. GitHub target: repository_dispatch.
+          if [ -z "${GH_DISPATCH_TOKEN}" ]; then
+            echo "::notice::dispatch_token is not set, so ${TARGET} was not told through GitHub. Its nightly run picks this up."
             exit 0
           fi
-          echo "${TARGET} told to rebuild."
-
-  socials:
-    needs: plan
-    if: inputs.send_socials && needs.plan.outputs.has_token == 'true' && needs.plan.outputs.shipped != '0'
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 5
-    steps:
-      - name: Send feature-shipped
-        env:
-          TOKEN: ${{ secrets.dispatch_token }}
-          TARGET: ${{ inputs.socials_repo }}
-          PAYLOAD: ${{ needs.plan.outputs.payload }}
-        run: |
-          body=$(printf '{"event_type":"feature-shipped","client_payload":%s}' "${PAYLOAD}")
-          status=$(curl -sS -o /tmp/dispatch.out -w '%{http_code}' --max-time 30 -X POST \
-            -H "Authorization: Bearer ${TOKEN}" -H "Accept: application/vnd.github+json" \
+          body=$(printf '{"event_type":"app-changed","client_payload":%s}' "${PAYLOAD}")
+          status=$(curl -sS -o "${out}" -w '%{http_code}' --max-time 30 -X POST \
+            -H "Authorization: Bearer ${GH_DISPATCH_TOKEN}" -H "Accept: application/vnd.github+json" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "https://api.github.com/repos/${TARGET}/dispatches" -d "${body}") || status=000
-          [ "${status}" = "204" ] || { echo "::warning::${TARGET} answered ${status}"; cat /tmp/dispatch.out || true; }
+          case "${status}" in
+            204) echo "${TARGET} told to rebuild." ;;
+            404)
+              echo "::notice::${TARGET} is not on GitHub (it has probably moved to Forgejo), so this GitHub run cannot tell it to rebuild: Forgejo is not reachable from GitHub-hosted runners and no Forgejo token is kept in GitHub. Call presence-dispatch from the app repo's Forgejo pull mirror (.forgejo/workflows, secret site_dispatch_token), or start the site's deploy workflow by hand. Its nightly run picks this up meanwhile." ;;
+            *)
+              echo "::warning::${TARGET} answered ${status}; its nightly run picks this change up."
+              cat "${out}" || true ;;
+          esac
