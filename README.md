@@ -3,8 +3,9 @@
 A reusable workflow. On every push to an app's trunk it tells that app's marketing and docs sites to rebuild, all at
 the same time.
 
-- `.github/workflows/presence-dispatch.yml`: the workflow. Usage is in its header comment.
-- `scripts/presence-diff.mjs`: works out which features a push touched or shipped, from `presence/features.json`.
+- `.github/workflows/presence-dispatch.yml`: the workflow. Usage is in its header comment. It also carries the
+  feature diff script (which features a push touched or shipped, from `presence/features.json`), so nothing is
+  downloaded at run time and the `uses:` pin covers the script.
 - `schemas/features.schema.json`: the format of `presence/features.json`.
 
 ## Where the sites are told
@@ -20,8 +21,8 @@ A Forgejo site repo is told only if one of its workflows keeps `app-changed` in 
 anywhere in the file) and has `workflow_dispatch:`. A site with none gets a warning naming it; its nightly run is the
 fallback.
 
-On Forgejo, `job.workflow_sha` is not available, so pass `kit_ref:` set to the same SHA as the `uses:` pin, or the
-feature list is sent empty (it only feeds GitHub `client_payload`, so Forgejo sites lose nothing).
+The feature diff reads the caller repo through the API of the server the run is on (`github.server_url`), so it works
+the same on GitHub and Forgejo. `kit_ref` is deprecated and ignored.
 
 ## Socials
 
@@ -30,5 +31,10 @@ deleted, so the send could only fail. Each app repo now sends it through `templa
 tdp-agent-skills. The `send_socials` and `socials_repo` inputs are still accepted, so existing callers keep working,
 and do nothing.
 
-Public on purpose, so public app repos can call it. It holds no hostnames, tokens or other internal detail; keep it
-that way (the Forgejo address comes from the run's own `github.server_url`).
+## Where it lives
+
+Canonical on Forgejo (`git.cluster.thedoodleproject.net/doodlemania2/fleet-presence-dispatch`; Derek, TDP-802,
+2026-12-05: Forgejo only). Open PRs there. The GitHub copy is a temporary read-only push mirror: it exists only so
+the callers still running on GitHub (Antiphona, MassCast, TDPdf, documenso) resolve `uses:`, and it is deleted once
+they all run their presence job on Forgejo. Keep the workflow free of hostnames, tokens and other internal detail
+while that copy is public (the Forgejo address comes from the run's own `github.server_url`).
